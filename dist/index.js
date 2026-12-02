@@ -1,6 +1,50 @@
 // index.ts
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync as readFileSync2, writeFileSync as writeFileSync2, existsSync as existsSync2, mkdirSync as mkdirSync2 } from "node:fs";
 import { resolve, join, extname } from "node:path";
+import { runInDetachedAsyncContext } from "openclaw/plugin-sdk/concurrency-runtime";
+
+// security.ts
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+function senderAllowed(sender, ids) {
+  return sender?.type === "HUMAN" && /^users\/\d+$/.test(sender?.name || "") && ids.includes(sender.name);
+}
+function isWebhookOwned(message, botUser) {
+  return Boolean(botUser) && (message.annotations || []).some((a) => a.type === "USER_MENTION" && a.userMention?.user?.name === botUser);
+}
+function validMessage(message, spaces) {
+  const space = message?.space?.name;
+  return spaces.has(space) && typeof message?.name === "string" && message.name.startsWith(space + "/messages/") && (!message.thread?.name || message.thread.name.startsWith(space + "/threads/"));
+}
+var Inbox = class {
+  constructor(path) {
+    this.path = path;
+    this.state = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { pending: {}, done: [] };
+  }
+  path;
+  state;
+  save() {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 448 });
+    writeFileSync(this.path + ".tmp", JSON.stringify(this.state), { mode: 384 });
+    renameSync(this.path + ".tmp", this.path);
+  }
+  enqueue(id, event) {
+    if (this.state.done.includes(id) || this.state.pending[id]) return;
+    this.state.pending[id] = event;
+    this.save();
+  }
+  entries() {
+    return Object.entries(this.state.pending);
+  }
+  complete(id) {
+    delete this.state.pending[id];
+    this.state.done.push(id);
+    this.state.done = this.state.done.slice(-1e4);
+    this.save();
+  }
+};
+
+// index.ts
 import { createSign, randomUUID } from "node:crypto";
 import {
   resolveInboundRouteEnvelopeBuilderWithRuntime
@@ -20,6 +64,9 @@ var lastRenewalCheck = 0;
 var subscriptionState = {};
 var logger;
 var pluginApi;
+var inbox;
+var polling = false;
+var subscriberCache = { token: null, expiresAt: 0 };
 var pollTimer = null;
 var MAX_DEDUP = 500;
 function markProcessed(msgName) {
@@ -39,7 +86,6 @@ function rememberSelfIdentity(created) {
   }
 }
 var RENEWAL_INTERVAL = 3e5;
-var SUBSCRIPTION_TTL = 14400;
 var STATE_FILE_NAME = "gchat-pubsub-subscription-state.json";
 var sessionBusy = /* @__PURE__ */ new Set();
 var sessionQueue = /* @__PURE__ */ new Map();
@@ -84,6 +130,7 @@ async function dispatchOrQueue(msg) {
     logger.info(`\u2705 [${msg.agent.agentId}] Pipeline complete for ${msg.space}`);
   } catch (err) {
     logger.error(`[${msg.agent.agentId}] Pipeline error: ${err.message}`);
+    throw err;
   } finally {
     sessionBusy.delete(sessionKey);
   }
@@ -187,6 +234,10 @@ async function crossAgentDispatch(params) {
 }
 async function httpJson(url, opts = {}) {
   const { method = "GET", headers = {}, body, timeoutMs = 15e3 } = opts;
+  if (config && url.startsWith("https://chat.googleapis.com/")) {
+    const match = new URL(url).pathname.match(/spaces\/[^/]+/);
+    if (match && targetSpaces && !targetSpaces.has(match[0])) throw new Error("Chat target outside configured spaces");
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -230,13 +281,18 @@ async function getOAuthToken() {
   const tokensFile = config.oauth.tokensFile;
   let tokens;
   try {
-    tokens = JSON.parse(readFileSync(tokensFile, "utf-8"));
+    tokens = JSON.parse(readFileSync2(tokensFile, "utf-8"));
   } catch {
     throw new Error(`Cannot read OAuth tokens from ${tokensFile}`);
   }
+  if (config.oauth.clientFile) {
+    const client = JSON.parse(readFileSync2(config.oauth.clientFile, "utf8")).installed;
+    tokens.client_id = client.client_id;
+    tokens.client_secret = client.client_secret;
+  }
   const result = await httpForm("https://oauth2.googleapis.com/token", {
-    client_id: config.oauth.clientId,
-    client_secret: config.oauth.clientSecret,
+    client_id: config.oauth.clientId || tokens.client_id,
+    client_secret: config.oauth.clientSecret || tokens.client_secret,
     refresh_token: tokens.refresh_token,
     grant_type: "refresh_token"
   });
@@ -247,23 +303,22 @@ async function getOAuthToken() {
   oauthCache.expiresAt = now + (result.expires_in || 3600);
   tokens.access_token = result.access_token;
   if (result.refresh_token) tokens.refresh_token = result.refresh_token;
-  writeFileSync(tokensFile, JSON.stringify(tokens, null, 2));
   logger.info(`OAuth token refreshed (expires in ${result.expires_in}s)`);
   return result.access_token;
 }
-async function getBotToken() {
+async function getBotToken(scope = "https://www.googleapis.com/auth/chat.bot", cache = botCache) {
   const now = Date.now() / 1e3;
-  if (botCache.token && now < botCache.expiresAt - 60) {
-    return botCache.token;
+  if (cache.token && now < cache.expiresAt - 60) {
+    return cache.token;
   }
-  const sa = JSON.parse(readFileSync(serviceAccountFile, "utf-8"));
+  const sa = JSON.parse(readFileSync2(serviceAccountFile, "utf-8"));
   const iat = Math.floor(now);
   const exp = iat + 3600;
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
   const payload = Buffer.from(
     JSON.stringify({
       iss: sa.client_email,
-      scope: "https://www.googleapis.com/auth/chat.bot https://www.googleapis.com/auth/chat.messages.reactions",
+      scope,
       aud: "https://oauth2.googleapis.com/token",
       iat,
       exp
@@ -277,8 +332,9 @@ async function getBotToken() {
     grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
     assertion: jwt
   });
-  botCache.token = result.access_token;
-  botCache.expiresAt = now + 3e3;
+  if (!result.access_token) throw new Error("Service-account token exchange failed");
+  cache.token = result.access_token;
+  cache.expiresAt = now + 3e3;
   logger.info("Bot SA token minted (valid ~50 min)");
   return result.access_token;
 }
@@ -341,7 +397,7 @@ function routeMessage(text, space) {
 }
 async function pullMessages(token) {
   const sub = `projects/${config.projectId}/subscriptions/${config.subscriptionId}`;
-  const { data } = await httpJson(
+  const { status, data } = await httpJson(
     `https://pubsub.googleapis.com/v1/${sub}:pull`,
     {
       method: "POST",
@@ -349,16 +405,18 @@ async function pullMessages(token) {
       body: { maxMessages: 10, returnImmediately: true }
     }
   );
+  if (status >= 400) throw new Error(`Pub/Sub pull failed (${status})`);
   return data.receivedMessages || [];
 }
 async function ackMessages(token, ackIds) {
   if (!ackIds.length) return;
   const sub = `projects/${config.projectId}/subscriptions/${config.subscriptionId}`;
-  await httpJson(`https://pubsub.googleapis.com/v1/${sub}:acknowledge`, {
+  const { status } = await httpJson(`https://pubsub.googleapis.com/v1/${sub}:acknowledge`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
     body: { ackIds }
   });
+  if (status >= 400) throw new Error(`Pub/Sub acknowledge failed (${status})`);
 }
 function resolveStateDir() {
   return pluginApi?.runtime?.state?.resolveStateDir?.() || resolve(process.cwd(), "..");
@@ -366,9 +424,9 @@ function resolveStateDir() {
 function loadSubState() {
   const stateDir = resolveStateDir();
   const fp = resolve(stateDir, STATE_FILE_NAME);
-  if (existsSync(fp)) {
+  if (existsSync2(fp)) {
     try {
-      return JSON.parse(readFileSync(fp, "utf-8"));
+      return JSON.parse(readFileSync2(fp, "utf-8"));
     } catch {
     }
   }
@@ -377,104 +435,56 @@ function loadSubState() {
 function saveSubState(state) {
   const stateDir = resolveStateDir();
   const fp = resolve(stateDir, STATE_FILE_NAME);
-  writeFileSync(fp, JSON.stringify(state, null, 2));
+  writeFileSync2(fp, JSON.stringify(state, null, 2));
+}
+async function finishOperation(data, token) {
+  for (let i = 0; !data.done && i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 1e3));
+    const result = await httpJson(`https://workspaceevents.googleapis.com/v1/${data.name}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (result.status >= 400) throw new Error(`Workspace operation failed (${result.status})`);
+    data = result.data;
+  }
+  if (!data.done || data.error || !data.response?.name) throw new Error("Workspace subscription operation incomplete or failed");
+  return data.response;
 }
 async function ensureSubscription(space, token) {
   const topic = `projects/${config.projectId}/topics/${config.topicId}`;
-  const now = Date.now() / 1e3;
-  const bufferSec = (config.renewalBufferMinutes ?? 30) * 60;
-  const existing = subscriptionState.subscriptions?.[space];
-  if (existing && existing.expiresAt > now + bufferSec) {
-    if (existing.name) {
-      try {
-        const { status: checkStatus, data: checkData } = await httpJson(
-          `https://workspaceevents.googleapis.com/v1/${existing.name}`,
-          { method: "GET", headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (checkStatus < 400 && checkData?.state === "ACTIVE") {
-          if (checkData.expireTime) {
-            const realExpiry = new Date(checkData.expireTime).getTime() / 1e3;
-            if (realExpiry !== existing.expiresAt) {
-              existing.expiresAt = realExpiry;
-              saveSubState(subscriptionState);
-              logger.info(`Updated ${space} expiry from API: ${checkData.expireTime}`);
-            }
-          }
-          return;
-        }
-        logger.warn(
-          `Subscription for ${space} state=${checkData?.state ?? checkStatus} \u2014 recreating`
-        );
-      } catch (e) {
-        logger.warn(`Subscription verify failed for ${space}: ${e.message} \u2014 recreating`);
-      }
-    }
-  }
-  logger.info(
-    `Creating/renewing Workspace Events subscription for ${space}`
-  );
-  const body = {
-    targetResource: `//chat.googleapis.com/${space}`,
-    eventTypes: ["google.workspace.chat.message.v1.created"],
-    notificationEndpoint: { pubsubTopic: topic },
-    payloadOptions: { includeResource: true }
-  };
-  const { status, data } = await httpJson(
-    "https://workspaceevents.googleapis.com/v1/subscriptions",
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body
-    }
-  );
-  if (status === 409) {
-    logger.info(`Subscription already exists for ${space} \u2014 fetching real expiry`);
-    try {
-      const filter = encodeURIComponent(`target_resource="//chat.googleapis.com/${space}"`);
-      const { status: listSt, data: listData } = await httpJson(
-        `https://workspaceevents.googleapis.com/v1/subscriptions?filter=${filter}`,
-        { method: "GET", headers: { Authorization: `Bearer ${token}` } }
-      );
-      const sub = listData?.subscriptions?.[0];
-      if (sub) {
-        const realExpiry = sub.expireTime ? new Date(sub.expireTime).getTime() / 1e3 : now + SUBSCRIPTION_TTL;
-        subscriptionState.subscriptions ??= {};
-        subscriptionState.subscriptions[space] = {
-          space,
-          name: sub.name,
-          expiresAt: realExpiry
-        };
-        saveSubState(subscriptionState);
-        logger.info(`Found existing subscription ${sub.name} (expires ${sub.expireTime || "~4h"})`);
-        return;
-      }
-    } catch (e) {
-      logger.warn(`Failed to list subscriptions for ${space}: ${e.message}`);
-    }
+  const target = `//chat.googleapis.com/${space}`;
+  const headers = { Authorization: `Bearer ${token}` };
+  const filter = encodeURIComponent(`event_types:"google.workspace.chat.message.v1.created" AND target_resource="${target}"`);
+  let pageToken = "";
+  let existing;
+  do {
+    const result2 = await httpJson(`https://workspaceevents.googleapis.com/v1/subscriptions?filter=${filter}&pageSize=100&pageToken=${encodeURIComponent(pageToken)}`, { headers });
+    if (result2.status >= 400) throw new Error(`Workspace subscription list failed (${result2.status})`);
+    existing = result2.data.subscriptions?.find((x) => x.targetResource === target && x.notificationEndpoint?.pubsubTopic === topic && x.eventTypes?.includes("google.workspace.chat.message.v1.created"));
+    pageToken = result2.data.nextPageToken || "";
+  } while (!existing && pageToken);
+  const bufferMs = (config.renewalBufferMinutes ?? 30) * 6e4;
+  if (existing?.state === "ACTIVE" && Date.parse(existing.expireTime) > Date.now() + bufferMs) {
     subscriptionState.subscriptions ??= {};
-    subscriptionState.subscriptions[space] = {
-      space,
-      expiresAt: now + SUBSCRIPTION_TTL
-    };
+    subscriptionState.subscriptions[space] = existing;
     saveSubState(subscriptionState);
     return;
   }
-  if (status >= 400) {
-    logger.error(
-      `Failed to create subscription for ${space}: ${status} ${JSON.stringify(data).slice(0, 300)}`
-    );
-    return;
-  }
-  subscriptionState.subscriptions ??= {};
-  subscriptionState.subscriptions[space] = {
-    space,
-    name: data.name,
-    expiresAt: now + SUBSCRIPTION_TTL
+  if (existing && existing.state !== "ACTIVE") throw new Error("Existing Workspace subscription suspended; reactivation required");
+  const url = existing ? `https://workspaceevents.googleapis.com/v1/${existing.name}?updateMask=ttl` : "https://workspaceevents.googleapis.com/v1/subscriptions";
+  const body = existing ? { name: existing.name, ttl: "14400s" } : {
+    targetResource: target,
+    eventTypes: ["google.workspace.chat.message.v1.created"],
+    notificationEndpoint: { pubsubTopic: topic },
+    payloadOptions: { includeResource: true },
+    ttl: "14400s"
   };
+  const result = await httpJson(url, { method: existing ? "PATCH" : "POST", headers, body });
+  if (result.status >= 400) throw new Error(`Workspace subscription setup failed (${result.status}): ${result.data?.error?.message || ""}`);
+  const sub = await finishOperation(result.data, token);
+  subscriptionState.subscriptions ??= {};
+  subscriptionState.subscriptions[space] = sub;
   saveSubState(subscriptionState);
-  logger.info(
-    `Workspace Events subscription created for ${space} (expires in ~4h)`
-  );
+  logger.info(`Workspace subscription ACTIVE: ${sub.name}, expires ${sub.expireTime}`);
 }
 async function checkAndRenewAll() {
   const token = await getOAuthToken();
@@ -483,6 +493,7 @@ async function checkAndRenewAll() {
       await ensureSubscription(space, token);
     } catch (e) {
       logger.error(`Subscription check failed for ${space}: ${e.message}`);
+      throw e;
     }
   }
 }
@@ -491,7 +502,7 @@ async function downloadAttachments(attachments, oauthToken) {
   const stateDir = resolveStateDir();
   const mediaDir = join(stateDir, "media", "inbound");
   try {
-    mkdirSync(mediaDir, { recursive: true });
+    mkdirSync2(mediaDir, { recursive: true });
   } catch {
   }
   const results = [];
@@ -620,7 +631,7 @@ async function resolveOutboundMedia(ref, opts = {}) {
     return { buffer: buffer2, filename: filename2, mimeType };
   }
   const localPath = trimmed.startsWith("file://") ? decodeURIComponent(new URL(trimmed).pathname) : resolve(trimmed);
-  const buffer = opts.readFile ? await opts.readFile(localPath) : readFileSync(localPath);
+  const buffer = opts.readFile ? await opts.readFile(localPath) : readFileSync2(localPath);
   const filename = localPath.split("/").pop() || "attachment";
   return { buffer, filename, mimeType: guessMimeType(filename) };
 }
@@ -772,6 +783,7 @@ async function processMessageInPipeline(params) {
   } = params;
   const chainKey = crossDispatchChainKey || `${threadName || space}:${messageName}:${Date.now()}`;
   const deliveredChunks = [];
+  let deliveryError;
   const api = pluginApi;
   const cfg = api.config;
   const runtime = api.runtime;
@@ -779,8 +791,8 @@ async function processMessageInPipeline(params) {
   const peerId = threadSessionIsolation && effectiveThreadId ? `${space}:thread:${effectiveThreadId.split("/").pop()}` : space;
   const { route, buildEnvelope } = resolveInboundRouteEnvelopeBuilderWithRuntime({
     cfg,
-    channel: "googlechatpubsub",
-    accountId: agentId,
+    channel: config.reuseGoogleChatSession ? "googlechat" : "googlechatpubsub",
+    accountId: config.reuseGoogleChatSession ? "default" : agentId,
     peer: {
       kind: "group",
       id: peerId
@@ -804,22 +816,22 @@ async function processMessageInPipeline(params) {
     From: `googlechatpubsub:${senderId}`,
     To: `googlechatpubsub:${space}`,
     SessionKey: route.sessionKey,
-    AccountId: agentId,
+    AccountId: config.reuseGoogleChatSession ? "default" : agentId,
     ChatType: "channel",
     ConversationLabel: fromLabel,
     SenderName: senderName || void 0,
     SenderId: senderId,
     WasMentioned: false,
-    CommandAuthorized: true,
-    Provider: "googlechatpubsub",
+    CommandAuthorized: false,
+    Provider: config.reuseGoogleChatSession ? "googlechat" : "googlechatpubsub",
     Surface: "googlechat",
     MessageSid: messageName,
     MessageSidFull: messageName,
     ReplyToId: threadName || void 0,
     ReplyToIdFull: threadName || void 0,
     GroupSpace: spaceDisplayName || void 0,
-    OriginatingChannel: "googlechatpubsub",
-    OriginatingTo: `googlechatpubsub:${space}`,
+    OriginatingChannel: config.reuseGoogleChatSession ? "googlechat" : "googlechatpubsub",
+    OriginatingTo: config.reuseGoogleChatSession ? `googlechat:${space}` : `googlechatpubsub:${space}`,
     ...attachmentPaths.length > 0 && {
       MediaPaths: attachmentPaths,
       // local file paths → sets path: value in normalizeAttachments
@@ -893,7 +905,7 @@ async function processMessageInPipeline(params) {
     dispatcherOptions: {
       ...prefixOptions,
       deliver: async (payload, info) => {
-        logger.info(`\u{1F4E4} deliver called! kind=${info?.kind || "?"} text=${(payload.text || "").slice(0, 100)} mediaUrls=${payload.mediaUrls?.length || 0}`);
+        logger.info(`Reply delivery kind=${info?.kind || "?"} attachments=${payload.mediaUrls?.length || 0}`);
         const botToken = await getBotToken();
         const replyText = payload.text?.trim();
         const mediaRefs = [
@@ -971,6 +983,7 @@ async function processMessageInPipeline(params) {
                   headers: { Authorization: `Bearer ${botToken}` },
                   body: msgBody
                 });
+                if (postResult.status >= 400) throw new Error(`Chat reply HTTP ${postResult.status}`);
                 logger.info(`POST fallback result: ${postResult.status}`);
               } else {
                 logger.info(`\u2705 PATCH succeeded`);
@@ -989,20 +1002,24 @@ async function processMessageInPipeline(params) {
                 headers: { Authorization: `Bearer ${botToken}` },
                 body: msgBody
               });
+              if (postResult.status >= 400) throw new Error(`Chat reply HTTP ${postResult.status}`);
               logger.info(`\u{1F4E8} POST result: ${postResult.status}`);
             }
           } catch (err) {
+            deliveryError = err;
             logger.error(`Chat API reply failed: ${err.message}`);
+            throw err;
           }
         }
       },
       onSkip: (payload, info) => {
-        logger.warn(`\u23ED\uFE0F Reply skipped: kind=${info?.kind} reason=${info?.reason} text=${(payload?.text || "").slice(0, 100)}`);
+        logger.warn(`\u23ED\uFE0F Reply skipped: kind=${info?.kind} reason=${info?.reason} `);
       },
       onHeartbeatStrip: () => {
         logger.info(`\u{1F493} Heartbeat strip triggered`);
       },
       onError: (err, info) => {
+        deliveryError = err;
         logger.error(
           `googlechatpubsub reply ${info?.kind || "?"} failed: ${String(err)}`
         );
@@ -1037,6 +1054,7 @@ async function processMessageInPipeline(params) {
       logger.error(`Failed to delete orphaned typing message: ${err.message}`);
     }
   }
+  if (deliveryError) throw deliveryError;
   if (config.crossAgentDispatch && deliveredChunks.length > 0) {
     const fullReply = deliveredChunks.join("\n");
     try {
@@ -1057,133 +1075,92 @@ async function processMessageInPipeline(params) {
     }
   }
 }
-async function sendReaction(oauthToken, messageName, emoji = "\u23F3") {
-  const url = `https://chat.googleapis.com/v1/${messageName}/reactions`;
-  const { status, data } = await httpJson(url, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${oauthToken}` },
-    body: { emoji: { unicode: emoji } }
-  });
-  if (status >= 400) {
-    logger.warn(
-      `Reaction failed (${status}): ${JSON.stringify(data).slice(0, 300)}`
-    );
-    return void 0;
-  } else {
-    logger.info(`\u23F3 Reacted to ${messageName} (reaction: ${data?.name})`);
-    return data?.name;
+function currentSenderAllowed(sender, space) {
+  if (!senderAllowed(sender, config.allowedSenderIds || [])) return false;
+  const source = pluginApi.config.channels?.googlechat;
+  const group = source?.groups?.[space];
+  if (!source?.enabled || !group || group.enabled === false || source.groupPolicy !== "allowlist") return false;
+  const aliases = [sender.name, config.senderEmails?.[sender.name]].filter(Boolean).map((v) => v.toLowerCase());
+  const matches = (entries) => Array.isArray(entries) && entries.some((v) => typeof v === "string" && aliases.includes(v.toLowerCase()));
+  return matches(source.groupAllowFrom) && matches(group.users);
+}
+async function processInbox() {
+  for (const [id, data] of inbox.entries()) {
+    const chatMsg = data.message;
+    if (!validMessage(chatMsg, targetSpaces) || !currentSenderAllowed(chatMsg.sender, chatMsg.space.name) || isWebhookOwned(chatMsg, config.botUser || "")) {
+      inbox.complete(id);
+      continue;
+    }
+    const sender = chatMsg.sender;
+    if (isSelfMessage(sender)) {
+      inbox.complete(id);
+      continue;
+    }
+    const space = chatMsg.space.name;
+    const text = (chatMsg.text || "").trim();
+    const attachments = chatMsg.attachment || chatMsg.attachments || [];
+    if (!text && !attachments.length) {
+      inbox.complete(id);
+      continue;
+    }
+    const matched = text ? routeMessage(text, space) : routingTable.get(space)?.alwaysListen || [];
+    const entry = routingTable.get(space);
+    let paths = [];
+    if (attachments.length) {
+      paths = (await downloadAttachments(attachments, await getOAuthToken())).map((a) => a.localPath);
+    }
+    for (const agent of matched) {
+      await dispatchOrQueue({
+        agent,
+        space,
+        spaceDisplayName: chatMsg.space.displayName || space,
+        senderId: sender.name,
+        senderName: sender.displayName || sender.name,
+        text,
+        messageName: chatMsg.name,
+        threadName: chatMsg.thread?.name || "",
+        eventTime: data.eventTime || chatMsg.createTime,
+        replyInThread: entry.replyInThread,
+        threadSessionIsolation: entry.threadSessionIsolation,
+        attachmentPaths: paths
+      });
+    }
+    inbox.complete(id);
   }
 }
 async function pollOnce() {
+  if (polling) return;
+  polling = true;
   try {
     if (Date.now() - lastRenewalCheck > RENEWAL_INTERVAL) {
       await checkAndRenewAll();
       lastRenewalCheck = Date.now();
     }
-    const oauthToken = await getOAuthToken();
-    const messages = await pullMessages(oauthToken);
-    if (!messages.length) return;
-    logger.info(`Pulled ${messages.length} message(s)`);
-    await ackMessages(
-      oauthToken,
-      messages.map((m) => m.ackId)
-    );
+    const token = await getBotToken("https://www.googleapis.com/auth/pubsub", subscriberCache);
+    const messages = await pullMessages(token);
+    const ackIds = [];
     for (const msg of messages) {
-      const raw = msg.message?.data;
-      if (!raw) continue;
-      let data;
+      const attrs = msg.message?.attributes || {};
+      if (attrs["ce-type"] && attrs["ce-type"] !== "google.workspace.chat.message.v1.created") {
+        ackIds.push(msg.ackId);
+        continue;
+      }
       try {
-        data = JSON.parse(Buffer.from(raw, "base64").toString());
-      } catch {
-        continue;
-      }
-      const chatMsg = data.message;
-      if (!chatMsg) continue;
-      const msgName = chatMsg.name || "";
-      if (msgName && processedMsgIds.has(msgName)) continue;
-      const sender = chatMsg.sender || {};
-      if (sender.type !== "HUMAN") continue;
-      if (isSelfMessage(sender)) {
-        markProcessed(msgName);
-        continue;
-      }
-      const space = chatMsg.space?.name || "";
-      if (!targetSpaces.has(space)) continue;
-      const text = (chatMsg.text || "").trim();
-      const rawAttachments = chatMsg.attachment || chatMsg.attachments || [];
-      if (!text && rawAttachments.length === 0) continue;
-      const displayName = sender.displayName || sender.name || "?";
-      logger.info(`\u{1F4E9} [${space}] ${displayName}: ${text.slice(0, 120)}${rawAttachments.length ? ` [${rawAttachments.length} attachment(s)]` : ""}`);
-      const matched = text ? routeMessage(text, space) : (() => {
-        const entry = routingTable.get(space);
-        return entry ? [...entry.alwaysListen] : [];
-      })();
-      if (!matched.length) {
-        markProcessed(msgName);
-        continue;
-      }
-      const routingEntry = routingTable.get(space);
-      const spaceReplyInThread = routingEntry?.replyInThread ?? false;
-      const spaceThreadIsolation = routingEntry?.threadSessionIsolation ?? spaceReplyInThread;
-      let pendingReactionName;
-      if (msgName) {
-        pendingReactionName = await sendReaction(oauthToken, msgName).catch(() => void 0);
-      }
-      let downloadedPaths = [];
-      if (rawAttachments.length > 0) {
-        try {
-          const downloaded = await downloadAttachments(rawAttachments, oauthToken);
-          downloadedPaths = downloaded.map((d) => d.localPath);
-          if (downloadedPaths.length > 0) {
-            logger.info(`\u{1F4CE} Downloaded ${downloadedPaths.length}/${rawAttachments.length} attachment(s)`);
-          }
-        } catch (err) {
-          logger.error(`Attachment download error: ${err.message}`);
+        const data = JSON.parse(Buffer.from(msg.message?.data || "", "base64").toString());
+        if (validMessage(data.message, targetSpaces) && currentSenderAllowed(data.message.sender, data.message.space.name) && !isWebhookOwned(data.message, config.botUser || "")) {
+          inbox.enqueue(data.message.name, data);
         }
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
       }
-      const dispatchPromises = [];
-      for (const agent of matched) {
-        logger.info(
-          `\u{1F916} [${agent.agentId}] Dispatching for ${space} (replyInThread=${spaceReplyInThread}, threadIsolation=${spaceThreadIsolation})`
-        );
-        dispatchPromises.push(
-          dispatchOrQueue({
-            agent,
-            space,
-            spaceDisplayName: chatMsg.space?.displayName || `space:${space}`,
-            senderId: sender.name || "",
-            senderName: displayName,
-            text,
-            messageName: msgName,
-            threadName: chatMsg.thread?.name || "",
-            eventTime: data.eventTime || chatMsg.createTime,
-            replyInThread: spaceReplyInThread,
-            threadSessionIsolation: spaceThreadIsolation,
-            attachmentPaths: downloadedPaths
-          })
-        );
-      }
-      await Promise.all(dispatchPromises);
-      if (pendingReactionName) {
-        try {
-          const reactionToken = await getOAuthToken();
-          await httpJson(`https://chat.googleapis.com/v1/${pendingReactionName}`, {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${reactionToken}` }
-          });
-          logger.info(`\u{1F9F9} Removed \u23F3 reaction: ${pendingReactionName}`);
-        } catch (err) {
-          logger.warn(`Failed to remove \u23F3 reaction: ${err.message}`);
-        }
-        pendingReactionName = void 0;
-      }
-      markProcessed(msgName);
+      ackIds.push(msg.ackId);
     }
+    if (ackIds.length) await ackMessages(token, ackIds);
+    await processInbox();
   } catch (e) {
     logger.error(`Poll error: ${e.message}`);
-    if (e.message?.includes("401") || e.message?.includes("UNAUTHENTICATED")) {
-      oauthCache.expiresAt = 0;
-    }
+  } finally {
+    polling = false;
   }
 }
 function register(api) {
@@ -1426,6 +1403,9 @@ function register(api) {
           logger.error("[googlechatpubsub] No serviceAccountFile configured");
           return;
         }
+        if (!config.allowedSenderIds?.length || config.allowedSenderIds.some((id) => !/^users\/\d+$/.test(id))) throw new Error("Explicit stable allowedSenderIds are required");
+        if (config.crossAgentDispatch) throw new Error("Cross-agent dispatch disabled in restricted fork");
+        inbox = new Inbox(join(resolveStateDir(), "googlechatpubsub-inbox.json"));
         routingTable = buildRoutingTable(config.bindings);
         targetSpaces = new Set(config.bindings.map((b) => b.space));
         subscriptionState = loadSubState();
@@ -1455,11 +1435,13 @@ function register(api) {
           lastRenewalCheck = Date.now();
         } catch (e) {
           logger.error(`[googlechatpubsub] Init failed: ${e.message}`);
+          throw e;
         }
-        pollTimer = setInterval(() => pollOnce(), pollMs);
+        pollTimer = runInDetachedAsyncContext(() => setInterval(() => pollOnce(), pollMs));
         logger.info("[googlechatpubsub] Poll loop started");
       } catch (startErr) {
-        logger.error(`[googlechatpubsub] start() CRASHED: ${startErr.stack || startErr.message}`);
+        logger.error(`[googlechatpubsub] start() failed: ${startErr.message}`);
+        throw startErr;
       }
     },
     stop: () => {
