@@ -19,3 +19,10 @@ test('ID not pinned in receiver cannot inherit broad native permissions',()=>{
  m.__setPolicy(c,policy); assert.equal(m.currentSenderAllowed({...sender,name:'users/999'},'spaces/test'),false);
  assert.equal(m.currentSenderAllowed(sender,'spaces/unconfigured'),false);
 });
+test('exclusive ingress requires native group webhook off while retaining allowlists',()=>{
+ const exclusive={...c,ownSpaceIngress:true};
+ m.__setPolicy(exclusive,policy);assert.equal(m.currentSenderAllowed(sender,'spaces/test'),false);
+ const paused={...policy,groups:{'spaces/test':{enabled:false,users:policy.groupAllowFrom}}};
+ m.__setPolicy(exclusive,paused);assert.equal(m.currentSenderAllowed(sender,'spaces/test'),true);
+ m.__setPolicy(exclusive,{...paused,groupAllowFrom:[]});assert.equal(m.currentSenderAllowed(sender,'spaces/test'),false);
+});

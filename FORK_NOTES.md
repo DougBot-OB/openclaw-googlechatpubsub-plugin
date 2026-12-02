@@ -3,8 +3,8 @@
 This fork augments the stock Google Chat webhook; it does not replace its authentication.
 
 - Requires explicit stable `allowedSenderIds`. Optional `senderEmails` maps verified IDs to aliases already present in the stock channel configuration. Never resolve identities by display name.
-- Both the stock channel's `groupAllowFrom` and exact space's `users` must permit that identity. Disabled/unconfigured spaces and absent policy fail closed.
-- Bot-mention annotations are owned exclusively by the authenticated stock webhook. Pub/Sub handles ordinary messages only. Do not disable that webhook.
+- Both the stock channel's `groupAllowFrom` and exact space's `users` must permit that identity. Unconfigured spaces and absent policy fail closed. Native disabled spaces fail closed except in explicit exclusive-ingress mode, which instead requires that native space webhook to be disabled.
+- By default bot mentions remain owned by the stock webhook. With `ownSpaceIngress: true`, the receiver handles both ordinary messages and mentions; it requires the exact native space webhook group to be disabled to prevent duplicate delivery. Other native spaces and DMs are untouched.
 - `reuseGoogleChatSession` resolves inbound routing through the existing `googlechat` channel, retaining its space-level conversation when thread isolation is false. It does not merge private/group contexts.
 - `CommandAuthorized` is false: chat participation is not privileged command authorization.
 - Pub/Sub pull and acknowledge use the existing service account with `pubsub` scope. Workspace Events and message reads use the separate user's read-only OAuth token. No additional user scopes are needed for text reception/replies.
@@ -21,4 +21,6 @@ Store configuration under `plugins.entries.googlechatpubsub.config`; enable the 
 
 Run `npm ci --ignore-scripts --legacy-peer-deps`, `npm run build`, `npm run typecheck`, and `npm test`. The OpenClaw peer must be available for typecheck. Live acceptance requires an allowlisted human's ordinary message and an @mention, checking one reply each, correct threads, restart recovery, and renewal. Do not claim live validation from unit tests alone.
 
-Rollback: disable `googlechatpubsub` in OpenClaw. The standard webhook remains configured and usable; no Chat app visibility or membership changes are required.
+Rollback: disable `googlechatpubsub` in OpenClaw; when exclusive ingress was used, re-enable the exact native group webhook and restore its previous reply mode. No Chat app visibility or membership changes are required.
+
+With `replyInThread: false`, root messages omit thread targeting entirely. Google gives all messages a thread resource, so only `threadReply: true` selects an existing thread. This avoids unintentionally creating a new thread for each reply.

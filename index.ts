@@ -13,7 +13,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { resolve, join, extname } from "node:path";
 import { runInDetachedAsyncContext } from "openclaw/plugin-sdk/concurrency-runtime";
-import { Inbox, senderAllowed, isWebhookOwned, validMessage } from "./security.js";
+import { Inbox, senderAllowed, isWebhookOwned, validMessage, replyThreadFor } from "./security.js";
 import { createSign, randomUUID } from "node:crypto";
 import {
   resolveInboundRouteEnvelopeBuilderWithRuntime,
@@ -60,6 +60,7 @@ interface PubSubConfig {
   botUser?: string;
   reactionsEnabled?: boolean;
   reuseGoogleChatSession?: boolean;
+  ownSpaceIngress?: boolean;
 }
 
 interface RoutingEntry {
@@ -1492,7 +1493,9 @@ function currentSenderAllowed(sender: any, space: string): boolean {
   if (!senderAllowed(sender, config.allowedSenderIds || [])) return false;
   const source = pluginApi.config.channels?.googlechat;
   const group = source?.groups?.[space];
-  if (!source?.enabled || !group || group.enabled === false || source.groupPolicy !== 'allowlist') return false;
+  if (!source?.enabled || !group || source.groupPolicy !== 'allowlist') return false;
+  // Exclusive ownership requires the stock space webhook to be disabled.
+  if (config.ownSpaceIngress ? group.enabled !== false : group.enabled === false) return false;
   const aliases = [sender.name, config.senderEmails?.[sender.name]].filter(Boolean).map((v: string) => v.toLowerCase());
   const matches = (entries: any) => Array.isArray(entries) && entries.some((v: any) => typeof v === 'string' && aliases.includes(v.toLowerCase()));
   return matches(source.groupAllowFrom) && matches(group.users);
@@ -1501,7 +1504,7 @@ function currentSenderAllowed(sender: any, space: string): boolean {
 async function processInbox(): Promise<void> {
   for (const [id, data] of inbox.entries()) {
     const chatMsg = data.message;
-    if (!validMessage(chatMsg, targetSpaces) || !currentSenderAllowed(chatMsg.sender, chatMsg.space.name) || isWebhookOwned(chatMsg, config.botUser || '')) {
+    if (!validMessage(chatMsg, targetSpaces) || !currentSenderAllowed(chatMsg.sender, chatMsg.space.name) || (!config.ownSpaceIngress && isWebhookOwned(chatMsg, config.botUser || ''))) {
       inbox.complete(id);
       continue;
     }
@@ -1520,7 +1523,7 @@ async function processInbox(): Promise<void> {
     for (const agent of matched) {
       await dispatchOrQueue({ agent, space, spaceDisplayName: chatMsg.space.displayName || space,
         senderId: sender.name, senderName: sender.displayName || sender.name,
-        text, messageName: chatMsg.name, threadName: chatMsg.thread?.name || '',
+        text, messageName: chatMsg.name, threadName: replyThreadFor(chatMsg, entry.replyInThread),
         eventTime: data.eventTime || chatMsg.createTime,
         replyInThread: entry.replyInThread, threadSessionIsolation: entry.threadSessionIsolation,
         attachmentPaths: paths });
@@ -1547,7 +1550,7 @@ async function pollOnce(): Promise<void> {
       }
       try {
         const data = JSON.parse(Buffer.from(msg.message?.data || '', 'base64').toString());
-        if (validMessage(data.message, targetSpaces) && currentSenderAllowed(data.message.sender, data.message.space.name) && !isWebhookOwned(data.message, config.botUser || '')) {
+        if (validMessage(data.message, targetSpaces) && currentSenderAllowed(data.message.sender, data.message.space.name) && !(!config.ownSpaceIngress && isWebhookOwned(data.message, config.botUser || ''))) {
           inbox.enqueue(data.message.name, data);
         }
       } catch (error) {

@@ -43,6 +43,9 @@ var Inbox = class {
     this.save();
   }
 };
+function replyThreadFor(message, forceThread = false) {
+  return forceThread || message?.threadReply === true ? message?.thread?.name || "" : "";
+}
 
 // index.ts
 import { createSign, randomUUID } from "node:crypto";
@@ -1079,7 +1082,8 @@ function currentSenderAllowed(sender, space) {
   if (!senderAllowed(sender, config.allowedSenderIds || [])) return false;
   const source = pluginApi.config.channels?.googlechat;
   const group = source?.groups?.[space];
-  if (!source?.enabled || !group || group.enabled === false || source.groupPolicy !== "allowlist") return false;
+  if (!source?.enabled || !group || source.groupPolicy !== "allowlist") return false;
+  if (config.ownSpaceIngress ? group.enabled !== false : group.enabled === false) return false;
   const aliases = [sender.name, config.senderEmails?.[sender.name]].filter(Boolean).map((v) => v.toLowerCase());
   const matches = (entries) => Array.isArray(entries) && entries.some((v) => typeof v === "string" && aliases.includes(v.toLowerCase()));
   return matches(source.groupAllowFrom) && matches(group.users);
@@ -1087,7 +1091,7 @@ function currentSenderAllowed(sender, space) {
 async function processInbox() {
   for (const [id, data] of inbox.entries()) {
     const chatMsg = data.message;
-    if (!validMessage(chatMsg, targetSpaces) || !currentSenderAllowed(chatMsg.sender, chatMsg.space.name) || isWebhookOwned(chatMsg, config.botUser || "")) {
+    if (!validMessage(chatMsg, targetSpaces) || !currentSenderAllowed(chatMsg.sender, chatMsg.space.name) || !config.ownSpaceIngress && isWebhookOwned(chatMsg, config.botUser || "")) {
       inbox.complete(id);
       continue;
     }
@@ -1118,7 +1122,7 @@ async function processInbox() {
         senderName: sender.displayName || sender.name,
         text,
         messageName: chatMsg.name,
-        threadName: chatMsg.thread?.name || "",
+        threadName: replyThreadFor(chatMsg, entry.replyInThread),
         eventTime: data.eventTime || chatMsg.createTime,
         replyInThread: entry.replyInThread,
         threadSessionIsolation: entry.threadSessionIsolation,
@@ -1147,7 +1151,7 @@ async function pollOnce() {
       }
       try {
         const data = JSON.parse(Buffer.from(msg.message?.data || "", "base64").toString());
-        if (validMessage(data.message, targetSpaces) && currentSenderAllowed(data.message.sender, data.message.space.name) && !isWebhookOwned(data.message, config.botUser || "")) {
+        if (validMessage(data.message, targetSpaces) && currentSenderAllowed(data.message.sender, data.message.space.name) && !(!config.ownSpaceIngress && isWebhookOwned(data.message, config.botUser || ""))) {
           inbox.enqueue(data.message.name, data);
         }
       } catch (error) {

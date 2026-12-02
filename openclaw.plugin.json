@@ -154,6 +154,10 @@
             "additionalProperties": {
               "type": "string"
             }
+          },
+          "ownSpaceIngress": {
+            "type": "boolean",
+            "description": "Exclusive space ingress: requires native webhook group enabled=false, retains native sender policies."
           }
         },
         "required": []
@@ -321,6 +325,10 @@
         "additionalProperties": {
           "type": "string"
         }
+      },
+      "ownSpaceIngress": {
+        "type": "boolean",
+        "description": "Exclusive space ingress: requires native webhook group enabled=false, retains native sender policies."
       }
     },
     "required": []

@@ -38,3 +38,9 @@ export class Inbox {
     this.save();
   }
 }
+
+// Google assigns a thread resource even to main-space root messages.
+// Only threadReply proves the sender was replying inside a thread.
+export function replyThreadFor(message: any, forceThread = false): string {
+  return forceThread || message?.threadReply === true ? message?.thread?.name || '' : '';
+}

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { buildSync } from 'esbuild';
 const dir = mkdtempSync(join(tmpdir(), 'gchat-security-'));
 buildSync({entryPoints:['security.ts'], outfile:join(dir,'security.mjs'), platform:'node', format:'esm'});
-const { senderAllowed, isWebhookOwned, validMessage, Inbox } = await import(join(dir,'security.mjs'));
+const { senderAllowed, isWebhookOwned, validMessage, Inbox, replyThreadFor } = await import(join(dir,'security.mjs'));
 const spaces = new Set(['spaces/test']);
 test('only allowlisted stable human IDs; reject display names and bots', () => {
  assert.equal(senderAllowed({name:'users/123',type:'HUMAN'},['users/123']),true);
@@ -41,4 +41,12 @@ test('persist before ack, survive restart and suppress completed redeliveries', 
 test('corrupt journal fails closed rather than dropping pending events', () => {
  const path=join(dir,'corrupt.json'); writeFileSync(path,'broken');
  assert.throws(()=>new Inbox(path));
+});
+
+test('root messages stay in main space; only actual thread replies retain thread', () => {
+ const root = {thread:{name:'spaces/test/threads/abc'},threadReply:false};
+ assert.equal(replyThreadFor(root), '');
+ assert.equal(replyThreadFor({...root,threadReply:true}), root.thread.name);
+ assert.equal(replyThreadFor({thread:root.thread}), '');
+ assert.equal(replyThreadFor(root,true), root.thread.name);
 });
