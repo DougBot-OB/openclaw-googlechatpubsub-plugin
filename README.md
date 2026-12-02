@@ -1,3 +1,5 @@
+> **DougBot restricted fork:** See [FORK_NOTES.md](FORK_NOTES.md) for required sender allowlists, stock-webhook coexistence, private credential files, and the reduced-scope deployment. The upstream setup below describes broader optional capabilities.
+
 # googlechatpubsub — OpenClaw Channel Plugin
 
 > **[📖 Visual Setup Guide](https://teyou.github.io/openclaw-googlechatpubsub-plugin/)** — step-by-step installation with screenshots

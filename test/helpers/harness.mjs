@@ -95,6 +95,8 @@ function buildModuleSource() {
   // is exposed through accessors rather than a live binding the tests could not
   // reset between cases.
   code +=
+    "\nexport { ensureSubscription, pollOnce };\nexport function __setReceiver(c,native,path){config=c;pluginApi={config:{channels:{googlechat:native}},runtime:{state:{resolveStateDir:()=>path.slice(0,path.lastIndexOf('/'))}}};inbox=new Inbox(path);targetSpaces=new Set(c.bindings.map(b=>b.space));routingTable=buildRoutingTable(c.bindings);subscriberCache={token:'mock',expiresAt:Date.now()/1000+3600};lastRenewalCheck=Date.now();}\n" +
+    "\nexport { currentSenderAllowed };\nexport function __setPolicy(c, native){config=c;pluginApi={config:{channels:{googlechat:native}}};}\n" +
     "\nexport { uploadAttachment, resolveOutboundMedia, sendMediaMessages, guessMimeType, MAX_UPLOAD_BYTES, EXT_TO_MIME };\n" +
     "export { markProcessed, isSelfMessage, rememberSelfIdentity, processedMsgIds, MAX_DEDUP };\n" +
     "export function __setSelfUserId(v){ selfUserId = v; }\n" +
